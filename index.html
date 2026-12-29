@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f3d3e">
+<title>Naadam</title>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+Tammudu+2:wght@600&family=Noto+Sans:wght@400;600&family=Noto+Sans+Telugu&family=Noto+Sans+Devanagari&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef3f1;--card:#fff;--ink:#102a2a;--mute:#56706e;--deep:#0f3d3e;--brass:#e0a526;--rec:#c0392b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0a1c1d;--card:#122b2c;--ink:#e6f0ee;--mute:#93aeab;--deep:#06292a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 'Noto Sans','Noto Sans Telugu','Noto Sans Devanagari',sans-serif;padding-bottom:40px}
+main{max-width:640px;margin:auto;padding:0 16px}
+header{background:var(--deep);color:#fff;text-align:center;padding:20px 16px 24px;border-radius:0 0 32px 32px}
+h1{font:600 2rem 'Baloo Tammudu 2',sans-serif;margin:0}
+canvas{width:100%;max-width:600px;height:80px;display:block;margin:auto}
+#time{font-size:2rem;font-variant-numeric:tabular-nums}
+button,.btn,input,select{font:inherit;border-radius:12px;border:1px solid var(--mute);padding:10px 14px;background:var(--card);color:var(--ink);cursor:pointer}
+input,select{width:100%;margin:4px 0;cursor:text}
+.main{background:var(--brass);color:#102a2a;border:0;font-weight:600}
+.on{background:var(--rec);color:#fff;border:0}
+#rec{min-width:180px;border-radius:99px;padding:16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;justify-content:center}
+.item{background:var(--card);border-radius:14px;padding:12px 16px;margin:10px 0;cursor:pointer}
+small{color:var(--mute)}
+h3{margin:20px 0 4px}
+pre{white-space:pre-wrap;font:inherit;background:var(--card);padding:12px;border-radius:12px}
+audio{width:100%;margin:4px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+<h1>Naadam నాదం</h1>
+<canvas id="wave" width="600" height="80"></canvas>
+<div id="time">00:00</div>
+<div class="row"><button id="rec" class="main">Start recording</button><button id="pause" hidden>Pause</button></div>
+</header>
+<main>
+<p id="msg" role="status"></p>
+<section id="home">
+<input id="search" placeholder="Search your recordings">
+<div id="list"></div>
+<div class="row"><label class="btn">Import audio<input id="file" type="file" accept="audio/*" hidden></label><button id="backup">Back up notes</button></div>
+<details><summary>Settings</summary>
+<input id="key" type="password" placeholder="Paste your free Gemini API key">
+<label>Write summaries in<select id="lang"><option>English</option><option>Telugu</option><option>Hindi</option></select></label>
+</details>
+</section>
+<section id="view" hidden></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const MODELS=['gemini-3.8-flash','gemini-3.6-flash','gemini-3.5-flash-lite'];
+let db,mr,stream,cur,chunkTimer,tick,secs=0,last=0,actx,an,lock,stopping,saves=[];
+
+const say=t=>$('msg').textContent=t;
+const req=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=(s,m='readonly')=>db.transaction(s,m).objectStore(s);
+const put=r=>req(store('rec','readwrite').put(r));
+const all=async()=>(await req(store('rec').getAll())).sort((a,b)=>b.id-a.id);
+const clock=s=>[s/60,s%60].map(n=>String(Math.floor(n)).padStart(2,'0')).join(':');
+function el(tag,text,parent,fn){const e=document.createElement(tag);if(text)e.textContent=text;if(fn)e.onclick=fn;parent&&parent.appendChild(e);return e}
+
+const open=indexedDB.open('naadam',1);
+open.onupgradeneeded=()=>{open.result.createObjectStore('rec',{keyPath:'id'});open.result.createObjectStore('audio')};
+open.onsuccess=()=>{db=open.result;navigator.storage?.persist?.();list()};
+open.onerror=()=>say('Storage is blocked. Open Naadam in normal Chrome, not incognito.');
+
+for(const id of ['key','lang']){try{$(id).value=localStorage.getItem('naadam-'+id)||$(id).value}catch{}
+$(id).onchange=()=>localStorage.setItem('naadam-'+id,$(id).value.trim())}
+
+async function list(){
+  const q=$('search').value.toLowerCase(),box=$('list');box.textContent='';
+  const items=(await all()).filter(r=>JSON.stringify(r).toLowerCase().includes(q));
+  if(!items.length)el('p',q?'No recording matches that.':'No recordings yet. Tap Start recording.',box);
+  for(const r of items){const d=el('div','',box,()=>show(r));d.className='item';el('div',r.title,d);
+    el('small',new Date(r.id).toLocaleString('en-IN')+(r.secs?', '+clock(r.secs):'')+(r.ai?', summarised':''),d)}
+}
+$('search').oninput=list;
+
+/* recording: saved in 5 minute parts so a crash loses little */
+function segment(){
+  const parts=[],rec=cur,n=rec.parts++;
+  mr=new MediaRecorder(stream,{audioBitsPerSecond:32000});
+  mr.ondataavailable=e=>e.data.size&&parts.push(e.data);
+  const m=mr;
+  saves.push(new Promise(done=>m.onstop=async()=>{
+    try{await req(store('audio','readwrite').put(new Blob(parts,{type:m.mimeType}),rec.id+':'+n));await put(rec)}
+    catch{say('Could not save. Check free space on your phone.')}
+    done()}));
+  mr.start(1000);
+}
+function count(){const now=Date.now();if(mr?.state==='recording'){secs+=(now-last)/1000;
+  if((chunkTimer+=(now-last)/1000)>=300){chunkTimer=0;mr.stop();segment()}}
+  last=now;$('time').textContent=clock(secs)}
+
+async function start(){
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{noiseSuppression:true,autoGainControl:true}})}
+  catch{return say('Allow microphone access for this site, then try again.')}
+  cur={id:Date.now(),title:'Recording '+new Date().toLocaleString('en-IN'),parts:0,secs:0,text:[]};
+  secs=0;chunkTimer=0;saves=[];last=Date.now();segment();await put(cur);
+  tick=setInterval(count,500);
+  actx=new AudioContext();an=actx.createAnalyser();actx.createMediaStreamSource(stream).connect(an);draw();
+  try{lock=await navigator.wakeLock.request('screen')}catch{}
+  $('rec').textContent='Stop and save';$('rec').className='on';$('pause').hidden=false;
+  say('Keep Naadam open and the screen on while recording.');
+}
+async function stop(){
+  if(stopping)return;stopping=true;
+  count();clearInterval(tick);cur.secs=Math.round(secs);mr.stop();await Promise.all(saves);
+  stream.getTracks().forEach(t=>t.stop());actx.close();an=null;lock?.release();mr=null;stopping=false;
+  $('rec').textContent='Start recording';$('rec').className='main';$('pause').hidden=true;$('pause').textContent='Pause';
+  say('Saved.');list();show(cur);
+}
+$('rec').onclick=()=>mr?stop():db&&start();
+$('pause').onclick=()=>{count();if(mr.state==='recording'){mr.pause();$('pause').textContent='Resume'}else{mr.resume();$('pause').textContent='Pause'}};
+
+function draw(){
+  const c=$('wave').getContext('2d'),d=new Uint8Array(512);
+  c.clearRect(0,0,600,80);an?.getByteTimeDomainData(d);
+  c.strokeStyle='#e0a526';c.lineWidth=3;c.beginPath();
+  for(let x=0;x<=600;x+=4){const v=an?(d[Math.floor(x/600*511)]-128)/128:0;c.lineTo(x,40+v*120*Math.sin(Math.PI*x/600))}
+  c.stroke();if(an)requestAnimationFrame(draw);
+}
+draw();
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  if(f.size>14e6)return say('That file is over 14 MB. Split it or record at a lower quality.');
+  const r={id:Date.now(),title:f.name,parts:1,secs:0,text:[]};
+  await req(store('audio','readwrite').put(f,r.id+':0'));await put(r);list();show(r);
+};
+
+/* Gemini */
+async function ask(parts,json){
+  const key=$('key').value.trim();if(!key)throw Error('Add your Gemini API key in Settings first.');
+  let err;
+  for(const m of MODELS){
+    const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,{method:'POST',
+      headers:{'Content-Type':'application/json','x-goog-api-key':key},
+      body:JSON.stringify({contents:[{parts}],generationConfig:json?{responseMimeType:'application/json'}:{}})});
+    const d=await res.json();
+    if(res.ok){const t=(d.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
+      if(t)return t;err=Error('The AI returned nothing. Try again.');continue}
+    err=Error(d.error?.message||'Request failed');
+    if(![404,429,500,503].includes(res.status))break;
+  }
+  throw err;
+}
+const b64=blob=>new Promise(ok=>{const f=new FileReader();f.onload=()=>ok(f.result.split(',')[1]);f.readAsDataURL(blob)});
+const mime=t=>{t=t.split(';')[0];return /m4a|mp4/.test(t)?'audio/mp4':t==='audio/mpeg'?'audio/mp3':t||'audio/webm'};
+const audio=(r,n)=>req(store('audio').get(r.id+':'+n));
+
+async function summarise(r){
+  try{
+    for(let n=0;n<r.parts;n++){
+      if(r.text[n])continue;
+      const a=await audio(r,n);if(!a)continue;
+      say(`Writing transcript, part ${n+1} of ${r.parts}…`);
+      r.text[n]=await ask([{inline_data:{mime_type:mime(a.type),data:await b64(a)}},
+        {text:'Transcribe this audio word for word. Speakers mix Telugu, English and Hindi: write each language in its own script and do not translate. Label speakers. If there is no speech, write [no speech]. Do not invent words.'}]);
+      await put(r);
+    }
+    say('Preparing summary…');
+    const out=await ask([{text:`Analyse this transcript of a conversation (Telugu, English, Hindi). Reply in ${$('lang').value} as JSON with keys: title (short string), summary (string), keyPoints, decisions, actionItems (each a string naming owner and deadline only if said), suggestions (your practical advice). All lists are arrays of strings. Use only what is in the transcript; suggestions may add advice.\n\n${r.text.join('\n')}`}],true);
+    r.ai=JSON.parse(out);r.done=[];r.title=r.ai.title||r.title;await put(r);say('Summary ready.');list();show(r);
+  }catch(e){say(e.message+' Your recording is safe; try again.')}
+}
+
+const asText=r=>[r.title,new Date(r.id).toLocaleString('en-IN'),r.ai&&[r.ai.summary,
+  ...['keyPoints','decisions','actionItems','suggestions'].map(k=>'\n'+k+':\n- '+(r.ai[k]||[]).join('\n- '))].join('\n'),
+  '\nTranscript:\n'+r.text.join('\n')].filter(Boolean).join('\n');
+function save(blob,name){const a=el('a');a.href=URL.createObjectURL(blob);a.download=name;a.click()}
+
+async function show(r){
+  const v=$('view');v.textContent='';v.hidden=false;$('home').hidden=true;
+  const row=()=>{const d=el('div','',v);d.className='row';return d};
+  el('button','Back',row(),()=>{v.hidden=true;$('home').hidden=false;list()});
+  const t=el('input','',v);t.value=r.title;t.onchange=()=>{r.title=t.value;put(r)};
+  for(let n=0;n<r.parts;n++){const a=await audio(r,n);if(!a)continue;
+    const p=el('audio','',v);p.controls=true;p.src=URL.createObjectURL(a);
+    el('button',`Download audio ${n+1}`,v,()=>save(a,`naadam-${r.id}-${n+1}.${a.type.includes('webm')?'webm':'m4a'}`))}
+  const b=el('button',r.ai?'Summarise again':'Summarise',row(),async()=>{b.disabled=true;await summarise(r);b.disabled=false});b.className='main';
+  if(r.ai){
+    el('h3','Summary',v);el('p',r.ai.summary,v);
+    for(const [k,h] of [['actionItems','Action items'],['keyPoints','Key points'],['decisions','Decisions'],['suggestions','Suggestions']]){
+      if(!r.ai[k]?.length)continue;el('h3',h,v);
+      r.ai[k].forEach((x,i)=>{if(k!=='actionItems')return el('p','• '+x,v);
+        const l=el('label','',el('div','',v)),c=el('input','',l);c.type='checkbox';c.style.width='auto';c.checked=r.done[i];
+        c.onchange=()=>{r.done[i]=c.checked;put(r)};l.append(' '+x)})}
+    el('h3','Ask about this recording',v);
+    const q=el('input','',v);q.placeholder='What did we agree about the price?';
+    const ans=el('p','',null);
+    el('button','Ask',row(),async()=>{ans.textContent='Thinking…';
+      try{ans.textContent=await ask([{text:`Answer only from this transcript, in ${$('lang').value}.\n${r.text.join('\n')}\n\nQuestion: ${q.value}`}])}
+      catch(e){ans.textContent=e.message}});
+    v.append(ans);
+  }
+  if(r.text.length){const d=el('details','',v);el('summary','Transcript',d);el('pre',r.text.join('\n'),d)}
+  const f=row();
+  el('button','Share',f,()=>navigator.share?navigator.share({title:r.title,text:asText(r)}).catch(()=>{}):save(new Blob([asText(r)]),'naadam.txt'));
+  const del=el('button','Delete',f,async()=>{
+    if(del.textContent==='Delete'){del.textContent='Tap again to delete';del.className='on';return}
+    for(let n=0;n<r.parts;n++)await req(store('audio','readwrite').delete(r.id+':'+n));
+    await req(store('rec','readwrite').delete(r.id));v.hidden=true;$('home').hidden=false;list()});
+}
+$('backup').onclick=async()=>save(new Blob([(await all()).map(asText).join('\n\n=====\n\n')]),'naadam-notes.txt');
+</script>
+</body>
+</html>
